@@ -15,7 +15,7 @@
 #include <esp_netif.h>
 
 // ---------- Configuration ----------
-#define LED_PIN 10
+#define LED_PIN 8
 static const int WIZ_CHANNEL = 1;  // Try 1, 6 or 11 if nothing works
 
 // WizMote buttons (customizable via captive portal)
@@ -79,6 +79,17 @@ const unsigned long AP_TIMEOUT = 600000;  // 10 minutes
 bool apActive = false;
 const byte DNS_PORT = 53;
 
+// ---------- Security: HTML Escaping ----------
+// Escapes HTML special characters to prevent XSS injection
+String htmlEscape(String input) {
+  input.replace("&", "&amp;");
+  input.replace("<", "&lt;");
+  input.replace(">", "&gt;");
+  input.replace("\"", "&quot;");
+  input.replace("'", "&#39;");
+  return input;
+}
+
 // ---------- Percent to PWM Conversion ----------
 // Converts percentage (0-100) to PWM (0-255)
 // User percentages are treated as perceptual brightness, so we map linearly
@@ -100,6 +111,46 @@ uint8_t pwmToPercent(uint8_t pwm) {
   return (uint8_t)((pwm * 100) / 255);
 }
 
+// ---------- Brightness Levels Parsing ----------
+// Parse comma-separated percentage string into PWM array
+// Returns: number of levels parsed (0 if none valid)
+uint8_t parseBrightnessLevels(String input, uint8_t* outputLevels, uint8_t maxLevels) {
+  uint8_t count = 0;
+  int startIndex = 0;
+
+  input.trim();
+  input += ",";  // Add trailing comma for easier parsing
+
+  for (int i = 0; i < input.length() && count < maxLevels; i++) {
+    if (input[i] == ',' || input[i] == ' ') {
+      if (i > startIndex) {
+        String value = input.substring(startIndex, i);
+        value.trim();
+
+        if (value.length() > 0) {
+          int percent = value.toInt();
+
+          // Validate percentage (1-100)
+          if (percent >= 1 && percent <= 100) {
+            outputLevels[count] = percentToPWM(percent);
+            count++;
+          }
+        }
+      }
+      startIndex = i + 1;
+    }
+  }
+
+  // If no valid levels, default to 100%
+  if (count == 0) {
+    outputLevels[0] = percentToPWM(100);
+    count = 1;
+    Serial.println("WARNING: No valid brightness levels, defaulting to 100%");
+  }
+
+  return count;
+}
+
 // ---------- Dynamic Connectionless Power Save Management ----------
 void updateConnectionlessPowerSave(uint8_t level) {
   if (level == 0) {
@@ -114,113 +165,8 @@ void updateConnectionlessPowerSave(uint8_t level) {
   }
 }
 
-// ---------- Captive Portal Web Interface ----------
-const char INDEX_HTML[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html>
-<head>
-  <title>WizMote Configuration</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>
-    body { font-family: Arial; margin: 20px; background: #f0f0f0; }
-    .container { max-width: 500px; margin: auto; background: white; padding: 20px; border-radius: 10px; }
-    h1 { color: #333; margin-bottom: 5px; }
-    h2 { color: #666; font-size: 18px; margin-top: 20px; margin-bottom: 10px; border-bottom: 2px solid #4CAF50; padding-bottom: 5px; }
-    label { display: block; margin-top: 10px; font-weight: bold; color: #555; }
-    input, select { width: 100%; padding: 8px; margin-top: 5px; font-size: 14px; border: 1px solid #ddd; border-radius: 4px; box-sizing: border-box; }
-    button { width: 100%; padding: 12px; margin: 20px 0 10px 0; font-size: 16px; background: #4CAF50; color: white; border: none; cursor: pointer; border-radius: 5px; }
-    button:hover { background: #45a049; }
-    .info { background: #e3f2fd; padding: 10px; border-radius: 5px; margin-top: 20px; font-size: 14px; }
-    .hint { font-size: 12px; color: #888; margin-top: 3px; }
-    .brightness-group { display: flex; gap: 10px; margin-top: 5px; }
-    .brightness-group > div { flex: 1; }
-    .brightness-group input { width: 100%; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <h1>🎛️ WizMote LED Control</h1>
-    <form action="/save" method="POST">
-
-      <h2>WiFi Access Point</h2>
-      <label for="ssid">SSID Name</label>
-      <input type="text" id="ssid" name="ssid" value="%SSID%" maxlength="31" required>
-      <div class="hint">Access point name (requires restart to apply)</div>
-
-      <h2>WizMote Button</h2>
-      <label for="button">Control Button</label>
-      <select id="button" name="button">
-        <option value="1">ON</option>
-        <option value="3">MOON</option>
-        <option value="8">Dim -</option>
-        <option value="9">Dim +</option>
-        <option value="16">Device 1</option>
-        <option value="17">Device 2</option>
-        <option value="18">Device 3</option>
-        <option value="19">Device 4</option>
-      </select>
-      <div class="hint">Button to cycle brightness levels</div>
-
-      <h2>Brightness Levels (%)</h2>
-      <label for="levels">Brightness Percentages</label>
-      <input type="text" id="levels" name="levels" value="%LEVELS%" placeholder="10, 50, 100" pattern="^\s*\d{1,3}(\s*,\s*\d{1,3})*\s*$">
-      <div class="hint">Comma-separated percentages (1-100%), max 10 levels. Leave empty for default 100%. Example: 5,20,50,100</div>
-
-      <h2>Fade Effect</h2>
-      <label for="fade">Fade Speed (1-255)</label>
-      <input type="number" id="fade" name="fade" value="%FADE%" min="1" max="255" required>
-      <div class="hint">PWM step per 10ms. Lower = slower (recommended: 20-50, default: 20)</div>
-
-      <h2>Test Controls</h2>
-      <div style="display:flex; gap:10px; margin-top:10px;">
-        <button type="button" onclick="togglePower()" style="flex:1; background:#FF5722;">🔌 ON/OFF</button>
-        <button type="button" onclick="nextLevel()" style="flex:1; background:#2196F3;">⬆️ Next Level</button>
-      </div>
-      <div id="testStatus" style="margin-top:10px; padding:10px; background:#fff3cd; border-radius:5px; font-size:14px; display:none;"></div>
-
-      <button type="submit">💾 Save Configuration</button>
-    </form>
-    <div class="info">
-      <strong>Current:</strong> %CURRENT%<br>
-      <strong>Status:</strong> AP will close after 10 minutes of inactivity
-    </div>
-  </div>
-  <script>
-    // Set selected button option on page load
-    document.getElementById('button').value = '%BUTTON_VALUE%';
-
-    // Test control functions
-    function showStatus(message, isError) {
-      const status = document.getElementById('testStatus');
-      status.textContent = message;
-      status.style.display = 'block';
-      status.style.background = isError ? '#f8d7da' : '#d1ecf1';
-      status.style.color = isError ? '#721c24' : '#0c5460';
-      setTimeout(() => { status.style.display = 'none'; }, 3000);
-    }
-
-    function togglePower() {
-      fetch('/api/toggle')
-        .then(res => res.json())
-        .then(data => {
-          const state = data.level === 0 ? 'OFF' : 'ON';
-          showStatus('LED ' + state + ' (Level ' + data.level + ', ' + data.percent + '%)', false);
-        })
-        .catch(err => showStatus('Error: ' + err, true));
-    }
-
-    function nextLevel() {
-      fetch('/api/next')
-        .then(res => res.json())
-        .then(data => {
-          showStatus('Level ' + data.level + ' (' + data.percent + '% brightness)', false);
-        })
-        .catch(err => showStatus('Error: ' + err, true));
-    }
-  </script>
-</body>
-</html>
-)rawliteral";
+// HTML template is now in separate file for easier editing
+#include "html_template.h"
 
 String getButtonName(uint8_t code) {
   switch(code) {
@@ -246,13 +192,16 @@ void handleRoot() {
     levelsString += String(pwmToPercent(BRIGHTNESS_LEVELS[i]));
   }
 
-  // Replace all placeholders with current values
-  html.replace("%SSID%", String(AP_SSID_CONFIG));
+  // Build current status (escaped for security)
+  String currentStatus = "Button " + getButtonName(WIZMOTE_BUTTON_ON) +
+                         ", " + String(NUM_LEVELS) + " levels [" + levelsString + "%], Fade " + String(FADE_STEP);
+
+  // Replace all placeholders with current values (HTML-escaped to prevent XSS)
+  html.replace("%SSID%", htmlEscape(String(AP_SSID_CONFIG)));
   html.replace("%BUTTON_VALUE%", String(WIZMOTE_BUTTON_ON));
-  html.replace("%LEVELS%", levelsString);
-  html.replace("%FADE%", String(FADE_STEP));
-  html.replace("%CURRENT%", "Button " + getButtonName(WIZMOTE_BUTTON_ON) +
-                            ", " + String(NUM_LEVELS) + " levels [" + levelsString + "%], Fade " + String(FADE_STEP));
+  html.replace("%LEVELS%", levelsString);  // Numbers only, safe
+  html.replace("%FADE%", String(FADE_STEP));  // Numbers only, safe
+  html.replace("%CURRENT%", htmlEscape(currentStatus));
 
   server.send(200, "text/html", html);
 }
@@ -283,50 +232,9 @@ void handleSave() {
     return;
   }
 
-  // Parse brightness levels (percentages separated by commas)
+  // Parse brightness levels using shared function
   uint8_t tempLevels[MAX_LEVELS];
-  uint8_t tempNumLevels = 0;
-  int startIndex = 0;
-
-  // Parse comma-separated values
-  levelsInput.trim();
-  levelsInput += ",";  // Add trailing comma for easier parsing
-
-  for (int i = 0; i < levelsInput.length(); i++) {
-    if (levelsInput[i] == ',' || levelsInput[i] == ' ') {
-      if (i > startIndex) {
-        String value = levelsInput.substring(startIndex, i);
-        value.trim();
-
-        if (value.length() > 0) {
-          int percent = value.toInt();
-
-          // Validate percentage
-          if (percent < 1 || percent > 100) {
-            server.send(400, "text/plain", "Each brightness level must be 1-100%");
-            return;
-          }
-
-          // Convert percentage to PWM with gamma correction
-          tempLevels[tempNumLevels] = percentToPWM(percent);
-          tempNumLevels++;
-
-          // Check max levels
-          if (tempNumLevels >= MAX_LEVELS) {
-            break;
-          }
-        }
-      }
-      startIndex = i + 1;
-    }
-  }
-
-  // If no valid levels parsed, default to 100%
-  if (tempNumLevels == 0) {
-    tempNumLevels = 1;
-    tempLevels[0] = percentToPWM(100);
-    Serial.println("WARNING: No valid levels found, defaulting to 100%");
-  }
+  uint8_t tempNumLevels = parseBrightnessLevels(levelsInput, tempLevels, MAX_LEVELS);
 
   // Update global variables
   newSSID.toCharArray(AP_SSID_CONFIG, 32);
@@ -696,41 +604,9 @@ void setup() {
 
   // Load brightness levels from percentage string (default: "10, 50, 100")
   String levelsString = preferences.getString("levels", "10, 50, 100");
-  NUM_LEVELS = preferences.getUChar("num_levels", 3);
 
-  // Parse percentage string and convert to PWM
-  int startIndex = 0;
-  uint8_t levelIndex = 0;
-  levelsString += ",";  // Add trailing comma
-
-  for (int i = 0; i < levelsString.length() && levelIndex < MAX_LEVELS; i++) {
-    if (levelsString[i] == ',' || levelsString[i] == ' ') {
-      if (i > startIndex) {
-        String value = levelsString.substring(startIndex, i);
-        value.trim();
-        if (value.length() > 0) {
-          int percent = value.toInt();
-          if (percent >= 1 && percent <= 100) {
-            BRIGHTNESS_LEVELS[levelIndex] = percentToPWM(percent);
-            levelIndex++;
-          }
-        }
-      }
-      startIndex = i + 1;
-    }
-  }
-
-  // Ensure NUM_LEVELS matches parsed count
-  if (levelIndex != NUM_LEVELS) {
-    NUM_LEVELS = levelIndex;
-  }
-
-  // Fallback to default if parsing failed
-  if (NUM_LEVELS == 0) {
-    Serial.println("WARNING: Failed to parse brightness levels, using default 100%");
-    NUM_LEVELS = 1;
-    BRIGHTNESS_LEVELS[0] = percentToPWM(100);
-  }
+  // Parse using shared function
+  NUM_LEVELS = parseBrightnessLevels(levelsString, BRIGHTNESS_LEVELS, MAX_LEVELS);
 
   // Load fade speed (default: 20)
   FADE_STEP = preferences.getUChar("fade", 20);

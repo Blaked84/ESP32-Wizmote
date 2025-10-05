@@ -14,70 +14,50 @@
 #include <esp_pm.h>
 #include <esp_netif.h>
 
-// ---------- Configuration ----------
-#define LED_PIN 8
-static const int WIZ_CHANNEL = 1;  // Try 1, 6 or 11 if nothing works
+// WizMote protocol decoder
+#include "wizmote_protocol.h"
 
-// WizMote buttons (customizable via captive portal)
-// Available codes:
-//   1  = ON
-//   2  = OFF (used for turn off)
-//   3  = MOON
-//   8  = Dim -
-//   9  = Dim +
-//   16 = Device 1
-//   17 = Device 2
-//   18 = Device 3
-//   19 = Device 4
-uint8_t WIZMOTE_BUTTON_ON = 19;  // Button for power on/cycle levels (loaded from NVS)
+// Configuration constants
+#include "Config.h"
 
-// Configurable parameters (loaded from NVS)
-char AP_SSID_CONFIG[32] = "WizMote-Config";  // AP SSID name
+// ---------- State Structures ----------
+// Group related state for better organization and maintainability
 
-// PWM Configuration
-#define PWM_CHANNEL 0
-#define PWM_FREQ 5000
-#define PWM_RESOLUTION 8  // 8 bits = 0-255
-
-// Brightness levels (gamma correction for uniform perceptual spacing)
-const uint8_t BRIGHTNESS_OFF = 0;  // OFF (special behavior, out of cycle)
-
-// Active levels (button cycle) - Configurable via web interface!
-#define MAX_LEVELS 10  // Maximum number of brightness levels
-uint8_t BRIGHTNESS_LEVELS[MAX_LEVELS] = {
-  25,   // Level 1: ~10% perceptual (Low)
-  128,  // Level 2: ~50% perceptual (Medium)
-  255   // Level 3: ~100% perceptual (High)
+struct LEDState {
+  uint8_t currentLevel = 0;                      // 0=off, 1-numLevels=active levels
+  uint8_t lastUsedLevel = DEFAULT_NUM_LEVELS;    // Last used level before turning off
+  uint8_t currentBrightness = 0;                 // Current PWM value
+  uint8_t targetBrightness = 0;                  // Target PWM value for fade
 };
-uint8_t NUM_LEVELS = 3;  // Current number of levels (1-10)
 
-// State variables
-uint8_t currentLevel = 0;           // 0=off, 1-NUM_LEVELS=active levels
-uint8_t lastUsedLevel = NUM_LEVELS; // Last used level (default: max level)
-uint8_t currentBrightness = 0;      // Current PWM value
-uint8_t targetBrightness = 0;       // Target PWM value
-uint8_t FADE_STEP = 20;             // Fade speed (configurable via web interface, 1-255)
+struct ConfigData {
+  uint8_t configuredButton = DEFAULT_BUTTON;     // WizMote button to cycle brightness
+  char apSSID[32] = DEFAULT_SSID;                // Access point SSID name
+  uint8_t brightnessLevels[MAX_LEVELS];          // PWM values for each level
+  uint8_t numLevels = DEFAULT_NUM_LEVELS;        // Current number of levels (1-10)
+  uint8_t fadeStep = DEFAULT_FADE_STEP;          // Fade speed (1-255)
 
-// Debounce
-unsigned long lastButtonPress = 0;
-const unsigned long DEBOUNCE_DELAY = 500;  // 500ms between each action
+  ConfigData() {
+    // Initialize default brightness levels
+    for (int i = 0; i < DEFAULT_NUM_LEVELS; i++) {
+      brightnessLevels[i] = DEFAULT_BRIGHTNESS_LEVELS[i];
+    }
+  }
+};
 
-// ---------- Captive Portal Configuration ----------
-WebServer server(80);
-DNSServer dnsServer;
-Preferences preferences;
+struct PortalState {
+  WebServer server{80};                          // Web server for config portal
+  DNSServer dnsServer;                           // DNS server for captive portal
+  Preferences preferences;                       // NVS storage
+  unsigned long apStartTime = 0;                 // AP start timestamp
+  unsigned long lastButtonPress = 0;             // Last button press timestamp (debounce)
+  bool apActive = false;                         // Is config portal active?
+};
 
-const char* AP_PASS = "";  // Open network (no password)
-
-// AP IP Configuration
-IPAddress apIP(192, 168, 4, 1);
-IPAddress gateway(192, 168, 4, 1);
-IPAddress subnet(255, 255, 255, 0);
-
-unsigned long apStartTime = 0;
-const unsigned long AP_TIMEOUT = 600000;  // 10 minutes
-bool apActive = false;
-const byte DNS_PORT = 53;
+// Global state instances
+LEDState led;
+ConfigData config;
+PortalState portal;
 
 // ---------- Security: HTML Escaping ----------
 // Escapes HTML special characters to prevent XSS injection
@@ -155,8 +135,8 @@ uint8_t parseBrightnessLevels(String input, uint8_t* outputLevels, uint8_t maxLe
 void updateConnectionlessPowerSave(uint8_t level) {
   if (level == 0) {
     // LED off → Enable WiFi power saving
-    esp_wifi_connectionless_module_set_wake_interval(40);
-    esp_now_set_wake_window(15);
+    esp_wifi_connectionless_module_set_wake_interval(POWER_SAVE_WAKE_INTERVAL);
+    esp_now_set_wake_window(POWER_SAVE_WINDOW_MS);
     Serial.println("Connectionless PS enabled (LED off)");
   } else {
     // LED on → Disable for stable PWM
@@ -165,8 +145,9 @@ void updateConnectionlessPowerSave(uint8_t level) {
   }
 }
 
-// HTML template is now in separate file for easier editing
+// HTML templates are now in separate files for easier editing
 #include "html_template.h"
+#include "confirmation_template.h"
 
 String getButtonName(uint8_t code) {
   switch(code) {
@@ -187,48 +168,48 @@ void handleRoot() {
 
   // Convert PWM values back to percentages for display
   String levelsString = "";
-  for (uint8_t i = 0; i < NUM_LEVELS; i++) {
+  for (uint8_t i = 0; i < config.numLevels; i++) {
     if (i > 0) levelsString += ", ";
-    levelsString += String(pwmToPercent(BRIGHTNESS_LEVELS[i]));
+    levelsString += String(pwmToPercent(config.brightnessLevels[i]));
   }
 
   // Build current status (escaped for security)
-  String currentStatus = "Button " + getButtonName(WIZMOTE_BUTTON_ON) +
-                         ", " + String(NUM_LEVELS) + " levels [" + levelsString + "%], Fade " + String(FADE_STEP);
+  String currentStatus = "Button " + getButtonName(config.configuredButton) +
+                         ", " + String(config.numLevels) + " levels [" + levelsString + "%], Fade " + String(config.fadeStep);
 
   // Replace all placeholders with current values (HTML-escaped to prevent XSS)
-  html.replace("%SSID%", htmlEscape(String(AP_SSID_CONFIG)));
-  html.replace("%BUTTON_VALUE%", String(WIZMOTE_BUTTON_ON));
+  html.replace("%SSID%", htmlEscape(String(config.apSSID)));
+  html.replace("%BUTTON_VALUE%", String(config.configuredButton));
   html.replace("%LEVELS%", levelsString);  // Numbers only, safe
-  html.replace("%FADE%", String(FADE_STEP));  // Numbers only, safe
+  html.replace("%FADE%", String(config.fadeStep));  // Numbers only, safe
   html.replace("%CURRENT%", htmlEscape(currentStatus));
 
-  server.send(200, "text/html", html);
+  portal.server.send(200, "text/html", html);
 }
 
 void handleSave() {
   // Validate all required parameters are present
-  if (!server.hasArg("ssid") || !server.hasArg("button") ||
-      !server.hasArg("levels") || !server.hasArg("fade")) {
-    server.send(400, "text/plain", "Missing parameters");
+  if (!portal.server.hasArg("ssid") || !portal.server.hasArg("button") ||
+      !portal.server.hasArg("levels") || !portal.server.hasArg("fade")) {
+    portal.server.send(400, "text/plain", "Missing parameters");
     return;
   }
 
   // Retrieve values from form
-  String newSSID = server.arg("ssid");
-  uint8_t newButton = server.arg("button").toInt();
-  String levelsInput = server.arg("levels");
-  uint8_t newFade = server.arg("fade").toInt();
+  String newSSID = portal.server.arg("ssid");
+  uint8_t newButton = portal.server.arg("button").toInt();
+  String levelsInput = portal.server.arg("levels");
+  uint8_t newFade = portal.server.arg("fade").toInt();
 
   // Validate SSID
   if (newSSID.length() == 0 || newSSID.length() > 31) {
-    server.send(400, "text/plain", "Invalid SSID length (1-31 chars)");
+    portal.server.send(400, "text/plain", "Invalid SSID length (1-31 chars)");
     return;
   }
 
   // Validate fade speed
   if (newFade == 0 || newFade > 255) {
-    server.send(400, "text/plain", "Fade speed must be 1-255");
+    portal.server.send(400, "text/plain", "Fade speed must be 1-255");
     return;
   }
 
@@ -237,130 +218,123 @@ void handleSave() {
   uint8_t tempNumLevels = parseBrightnessLevels(levelsInput, tempLevels, MAX_LEVELS);
 
   // Update global variables
-  newSSID.toCharArray(AP_SSID_CONFIG, 32);
-  WIZMOTE_BUTTON_ON = newButton;
-  NUM_LEVELS = tempNumLevels;
+  newSSID.toCharArray(config.apSSID, 32);
+  config.configuredButton = newButton;
+  config.numLevels = tempNumLevels;
   for (uint8_t i = 0; i < tempNumLevels; i++) {
-    BRIGHTNESS_LEVELS[i] = tempLevels[i];
+    config.brightnessLevels[i] = tempLevels[i];
   }
-  FADE_STEP = newFade;
+  config.fadeStep = newFade;
 
-  // Update lastUsedLevel if needed
-  if (lastUsedLevel > NUM_LEVELS) {
-    lastUsedLevel = NUM_LEVELS;
+  // Update led.lastUsedLevel if needed
+  if (led.lastUsedLevel > config.numLevels) {
+    led.lastUsedLevel = config.numLevels;
   }
 
   // Save to NVS
-  preferences.begin("wizmote", false);
-  preferences.putString("ssid", newSSID);
-  preferences.putUChar("button", newButton);
-  preferences.putString("levels", levelsInput);  // Save as percentage string
-  preferences.putUChar("num_levels", tempNumLevels);
-  preferences.putUChar("fade", newFade);
-  preferences.end();
+  portal.preferences.begin("wizmote", false);
+  portal.preferences.putString("ssid", newSSID);
+  portal.preferences.putUChar("button", newButton);
+  portal.preferences.putString("levels", levelsInput);  // Save as percentage string
+  portal.preferences.putUChar("num_levels", tempNumLevels);
+  portal.preferences.putUChar("fade", newFade);
+  portal.preferences.end();
 
   // Log changes
   Serial.println("=== Configuration Saved ===");
-  Serial.print("SSID: "); Serial.println(AP_SSID_CONFIG);
+  Serial.print("SSID: "); Serial.println(config.apSSID);
   Serial.print("Button: "); Serial.println(getButtonName(newButton));
-  Serial.print("Num Levels: "); Serial.println(NUM_LEVELS);
+  Serial.print("Num Levels: "); Serial.println(config.numLevels);
   Serial.print("Levels (PWM): [");
-  for (uint8_t i = 0; i < NUM_LEVELS; i++) {
+  for (uint8_t i = 0; i < config.numLevels; i++) {
     if (i > 0) Serial.print(", ");
-    Serial.print(BRIGHTNESS_LEVELS[i]);
+    Serial.print(config.brightnessLevels[i]);
   }
   Serial.println("]");
   Serial.print("Levels (%%): [");
-  for (uint8_t i = 0; i < NUM_LEVELS; i++) {
+  for (uint8_t i = 0; i < config.numLevels; i++) {
     if (i > 0) Serial.print(", ");
-    Serial.print(pwmToPercent(BRIGHTNESS_LEVELS[i]));
+    Serial.print(pwmToPercent(config.brightnessLevels[i]));
   }
   Serial.println("]");
   Serial.print("Fade: "); Serial.println(newFade);
 
   // Build brightness display string
   String brightnessDisplay = "";
-  for (uint8_t i = 0; i < NUM_LEVELS; i++) {
+  for (uint8_t i = 0; i < config.numLevels; i++) {
     if (i > 0) brightnessDisplay += ", ";
-    brightnessDisplay += String(pwmToPercent(BRIGHTNESS_LEVELS[i])) + "%";
+    brightnessDisplay += String(pwmToPercent(config.brightnessLevels[i])) + "%";
   }
 
-  // Send confirmation page
-  String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
-  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-  html += "<meta http-equiv='refresh' content='5;url=/'>";
-  html += "<style>body{font-family:Arial;text-align:center;padding:50px;background:#f0f0f0;}";
-  html += ".box{background:white;padding:30px;border-radius:10px;max-width:400px;margin:auto;}";
-  html += "h1{color:#4CAF50;}</style></head><body><div class='box'>";
-  html += "<h1>✅ Configuration Saved!</h1>";
-  html += "<p><strong>SSID:</strong> " + String(AP_SSID_CONFIG) + " (restart to apply)</p>";
-  html += "<p><strong>Button:</strong> " + getButtonName(newButton) + "</p>";
-  html += "<p><strong>Brightness:</strong> " + brightnessDisplay + " (" + String(NUM_LEVELS) + " levels)</p>";
-  html += "<p><strong>Fade:</strong> " + String(newFade) + "</p>";
-  html += "<p style='color:#888;margin-top:20px;'>Redirecting in 5 seconds...</p>";
-  html += "</div></body></html>";
-  server.send(200, "text/html", html);
+  // Send confirmation page using template
+  String html = String(CONFIRMATION_HTML);
+  html.replace("%SSID%", htmlEscape(String(config.apSSID)));
+  html.replace("%BUTTON_NAME%", getButtonName(newButton));
+  html.replace("%BRIGHTNESS_DISPLAY%", brightnessDisplay);
+  html.replace("%config.numLevels%", String(config.numLevels));
+  html.replace("%FADE%", String(newFade));
+  portal.server.send(200, "text/html", html);
 }
 
 void handleApiToggle() {
   // Toggle LED on/off
-  if (currentLevel == 0) {
+  if (led.currentLevel == 0) {
     // Turn ON - restore last used level
-    currentLevel = lastUsedLevel;
-    targetBrightness = BRIGHTNESS_LEVELS[currentLevel - 1];
-    updateConnectionlessPowerSave(currentLevel);
+    led.currentLevel = led.lastUsedLevel;
+    led.targetBrightness = config.brightnessLevels[led.currentLevel - 1];
+    updateConnectionlessPowerSave(led.currentLevel);
   } else {
     // Turn OFF
-    currentLevel = 0;
-    targetBrightness = BRIGHTNESS_OFF;
-    updateConnectionlessPowerSave(currentLevel);
+    led.currentLevel = 0;
+    led.targetBrightness = BRIGHTNESS_OFF;
+    updateConnectionlessPowerSave(led.currentLevel);
   }
 
   // Send JSON response
-  String json = "{\"level\":" + String(currentLevel) +
-                ",\"brightness\":" + String(targetBrightness) +
-                ",\"percent\":" + String(currentLevel > 0 ? pwmToPercent(BRIGHTNESS_LEVELS[currentLevel - 1]) : 0) + "}";
-  server.send(200, "application/json", json);
+  String json = "{\"level\":" + String(led.currentLevel) +
+                ",\"brightness\":" + String(led.targetBrightness) +
+                ",\"percent\":" + String(led.currentLevel > 0 ? pwmToPercent(config.brightnessLevels[led.currentLevel - 1]) : 0) + "}";
+  portal.server.send(200, "application/json", json);
 
   Serial.print("API Toggle - Level: ");
-  Serial.println(currentLevel);
+  Serial.println(led.currentLevel);
 }
 
 void handleApiNext() {
   // Cycle to next brightness level
-  if (currentLevel == 0) {
+  if (led.currentLevel == 0) {
     // If off, turn on to first level
-    currentLevel = 1;
+    led.currentLevel = 1;
   } else {
     // Normal cycle
-    currentLevel++;
-    if (currentLevel > NUM_LEVELS) {
-      currentLevel = 1;  // Loop back to first level
+    led.currentLevel++;
+    if (led.currentLevel > config.numLevels) {
+      led.currentLevel = 1;  // Loop back to first level
     }
   }
 
   // Update target and last used level
-  lastUsedLevel = currentLevel;
-  targetBrightness = BRIGHTNESS_LEVELS[currentLevel - 1];
-  updateConnectionlessPowerSave(currentLevel);
+  led.lastUsedLevel = led.currentLevel;
+  led.targetBrightness = config.brightnessLevels[led.currentLevel - 1];
+  updateConnectionlessPowerSave(led.currentLevel);
 
   // Send JSON response
-  String json = "{\"level\":" + String(currentLevel) +
-                ",\"brightness\":" + String(targetBrightness) +
-                ",\"percent\":" + String(pwmToPercent(BRIGHTNESS_LEVELS[currentLevel - 1])) + "}";
-  server.send(200, "application/json", json);
+  String json = "{\"level\":" + String(led.currentLevel) +
+                ",\"brightness\":" + String(led.targetBrightness) +
+                ",\"percent\":" + String(pwmToPercent(config.brightnessLevels[led.currentLevel - 1])) + "}";
+  portal.server.send(200, "application/json", json);
 
   Serial.print("API Next - Level: ");
-  Serial.print(currentLevel);
+  Serial.print(led.currentLevel);
   Serial.print(" (");
-  Serial.print(pwmToPercent(BRIGHTNESS_LEVELS[currentLevel - 1]));
+  Serial.print(pwmToPercent(config.brightnessLevels[led.currentLevel - 1]));
   Serial.println("%)");
 }
 
 void handleNotFound() {
   // Captive portal: redirect all requests to root
-  server.sendHeader("Location", "/", true);
-  server.send(302, "text/plain", "");
+  portal.server.sendHeader("Location", "/", true);
+  portal.server.send(302, "text/plain", "");
 }
 
 void startConfigPortal() {
@@ -369,50 +343,50 @@ void startConfigPortal() {
   // AP is already configured and started in initEspNow()
   // Just print the info
   Serial.print("AP IP address: ");
-  Serial.println(apIP);
+  Serial.println(AP_IP);
   Serial.print("SSID: ");
-  Serial.println(AP_SSID_CONFIG);
+  Serial.println(config.apSSID);
   Serial.print("Channel: ");
   Serial.println(WIZ_CHANNEL);
 
   // Setup DNS server for captive portal
-  dnsServer.start(DNS_PORT, "*", apIP);
+  portal.dnsServer.start(DNS_PORT, "*", AP_IP);
 
   // Setup web server routes
-  server.on("/", handleRoot);
-  server.on("/save", HTTP_POST, handleSave);
-  server.on("/api/toggle", handleApiToggle);
-  server.on("/api/next", handleApiNext);
-  server.onNotFound(handleNotFound);
-  server.begin();
+  portal.server.on("/", handleRoot);
+  portal.server.on("/save", HTTP_POST, handleSave);
+  portal.server.on("/api/toggle", handleApiToggle);
+  portal.server.on("/api/next", handleApiNext);
+  portal.server.onNotFound(handleNotFound);
+  portal.server.begin();
 
-  apActive = true;
-  apStartTime = millis();
+  portal.apActive = true;
+  portal.apStartTime = millis();
   Serial.println("Config portal started");
 }
 
 void stopConfigPortal() {
   Serial.println("Stopping configuration portal...");
-  server.stop();
-  dnsServer.stop();
+  portal.server.stop();
+  portal.dnsServer.stop();
 
   // Switch from APSTA to STA mode (keeps ESP-NOW working)
   esp_wifi_set_mode(WIFI_MODE_STA);
 
-  apActive = false;
+  portal.apActive = false;
   Serial.println("Config portal stopped - AP disabled, ESP-NOW still active");
 }
 
 void checkPortalTimeout() {
-  if (!apActive) return;
+  if (!portal.apActive) return;
 
   // Check if any clients connected
   if (WiFi.softAPgetStationNum() > 0) {
     // Client connected, reset timer
-    apStartTime = millis();
+    portal.apStartTime = millis();
   } else {
     // No clients, check timeout
-    if (millis() - apStartTime > AP_TIMEOUT) {
+    if (millis() - portal.apStartTime > AP_TIMEOUT_MS) {
       stopConfigPortal();
     }
   }
@@ -422,74 +396,61 @@ void checkPortalTimeout() {
 void onEspNowRecv(const esp_now_recv_info *info, const uint8_t *data, int len) {
   // Debounce: ignore presses that are too fast
   unsigned long now = millis();
-  if (now - lastButtonPress < DEBOUNCE_DELAY) {
+  if (now - portal.lastButtonPress < DEBOUNCE_MS) {
     return;
   }
-  lastButtonPress = now;
+  portal.lastButtonPress = now;
 
-  // Validate WizMote payload length (minimum 7 bytes: program + seq[4] + unknown + button)
-  if (len < 7) {
-    Serial.println("Invalid WizMote payload length");
-    return;
+  // Parse WizMote packet and extract button code
+  uint8_t button;
+  if (!parseWizMoteButton(data, len, &button)) {
+    return;  // Invalid packet
   }
 
-  // Optional: validate program byte (0x91 or 0x81)
-  if (data[0] != 0x91 && data[0] != 0x81) {
-    Serial.println("Invalid WizMote program byte");
-    return;
-  }
-
-  // Read button code from FIXED position (byte 6)
-  uint8_t button = data[6];
-
-  // Debug: print full payload
-  Serial.print("WizMote payload: ");
-  for (int i = 0; i < len; i++) {
-    Serial.printf("%02X ", data[i]);
-  }
-  Serial.printf("→ button=%d\n", button);
+  // Debug: print payload
+  printWizMotePayload(data, len);
 
   // Process button press
-  if (button == WIZMOTE_BUTTON_ON) {  // ON Button - Cycle between levels
+  if (button == config.configuredButton) {  // User-configured button pressed - Cycle between levels
     // Block if a fade is in progress (except for OFF)
-    if (currentBrightness != targetBrightness) {
+    if (led.currentBrightness != led.targetBrightness) {
       return;
     }
-    if (currentLevel == 0) {
+    if (led.currentLevel == 0) {
       // If off, restore last used level
-      currentLevel = lastUsedLevel;
+      led.currentLevel = led.lastUsedLevel;
     } else {
       // If on, normal cycle
-      currentLevel++;
-      if (currentLevel > NUM_LEVELS) {
-        currentLevel = 1;  // Loop: 1 -> 2 -> 3 -> ... -> 1
+      led.currentLevel++;
+      if (led.currentLevel > config.numLevels) {
+        led.currentLevel = 1;  // Loop: 1 -> 2 -> 3 -> ... -> 1
       }
     }
 
     // Save current level
-    lastUsedLevel = currentLevel;
+    led.lastUsedLevel = led.currentLevel;
 
     // Set target based on level (direct array access)
-    targetBrightness = BRIGHTNESS_LEVELS[currentLevel - 1];
+    led.targetBrightness = config.brightnessLevels[led.currentLevel - 1];
     Serial.print("Level ");
-    Serial.print(currentLevel);
+    Serial.print(led.currentLevel);
     Serial.print("/");
-    Serial.println(NUM_LEVELS);
+    Serial.println(config.numLevels);
 
     // Manage connectionless PS based on state
-    updateConnectionlessPowerSave(currentLevel);
+    updateConnectionlessPowerSave(led.currentLevel);
   }
-  else if (button == 2) {  // OFF Button
+  else if (button == WIZMOTE_BUTTON_OFF) {  // OFF Button
     // Ignore if already off or turning off
-    if (currentLevel == 0 && targetBrightness == 0) {
+    if (led.currentLevel == 0 && led.targetBrightness == 0) {
       return;
     }
-    currentLevel = 0;
-    targetBrightness = BRIGHTNESS_OFF;
+    led.currentLevel = 0;
+    led.targetBrightness = BRIGHTNESS_OFF;
     Serial.println("LED OFF");
 
     // Manage connectionless PS based on state
-    updateConnectionlessPowerSave(currentLevel);
+    updateConnectionlessPowerSave(led.currentLevel);
   }
 }
 
@@ -536,8 +497,8 @@ bool initEspNow(int channel) {
 
   // Configure AP before starting WiFi
   wifi_config_t ap_config = {};
-  strcpy((char*)ap_config.ap.ssid, AP_SSID_CONFIG);
-  ap_config.ap.ssid_len = strlen(AP_SSID_CONFIG);
+  strcpy((char*)ap_config.ap.ssid, config.apSSID);
+  ap_config.ap.ssid_len = strlen(config.apSSID);
   strcpy((char*)ap_config.ap.password, AP_PASS);
   ap_config.ap.channel = channel;
   ap_config.ap.authmode = WIFI_AUTH_OPEN;
@@ -609,44 +570,44 @@ void setup() {
   btStop();
 
   // Load saved configuration from NVS
-  preferences.begin("wizmote", true);  // Read-only
+  portal.preferences.begin("wizmote", true);  // Read-only
 
   // Load SSID (default: "WizMote-Config")
-  String savedSSID = preferences.getString("ssid", "WizMote-Config");
-  savedSSID.toCharArray(AP_SSID_CONFIG, 32);
+  String savedSSID = portal.preferences.getString("ssid", "WizMote-Config");
+  savedSSID.toCharArray(config.apSSID, 32);
 
   // Load WizMote button (default: Device 4)
-  WIZMOTE_BUTTON_ON = preferences.getUChar("button", 19);
+  config.configuredButton = portal.preferences.getUChar("button", 19);
 
   // Load brightness levels from percentage string (default: "10, 50, 100")
-  String levelsString = preferences.getString("levels", "10, 50, 100");
+  String levelsString = portal.preferences.getString("levels", "10, 50, 100");
 
   // Parse using shared function
-  NUM_LEVELS = parseBrightnessLevels(levelsString, BRIGHTNESS_LEVELS, MAX_LEVELS);
+  config.numLevels = parseBrightnessLevels(levelsString, config.brightnessLevels, MAX_LEVELS);
 
   // Load fade speed (default: 20)
-  FADE_STEP = preferences.getUChar("fade", 20);
+  config.fadeStep = portal.preferences.getUChar("fade", 20);
 
-  preferences.end();
+  portal.preferences.end();
 
   // Log loaded configuration
   Serial.println("=== Loaded Configuration ===");
-  Serial.print("SSID: "); Serial.println(AP_SSID_CONFIG);
-  Serial.print("Button: "); Serial.println(getButtonName(WIZMOTE_BUTTON_ON));
-  Serial.print("Num Levels: "); Serial.println(NUM_LEVELS);
+  Serial.print("SSID: "); Serial.println(config.apSSID);
+  Serial.print("Button: "); Serial.println(getButtonName(config.configuredButton));
+  Serial.print("Num Levels: "); Serial.println(config.numLevels);
   Serial.print("Levels (PWM): [");
-  for (uint8_t i = 0; i < NUM_LEVELS; i++) {
+  for (uint8_t i = 0; i < config.numLevels; i++) {
     if (i > 0) Serial.print(", ");
-    Serial.print(BRIGHTNESS_LEVELS[i]);
+    Serial.print(config.brightnessLevels[i]);
   }
   Serial.println("]");
   Serial.print("Levels (%%): [");
-  for (uint8_t i = 0; i < NUM_LEVELS; i++) {
+  for (uint8_t i = 0; i < config.numLevels; i++) {
     if (i > 0) Serial.print(", ");
-    Serial.print(pwmToPercent(BRIGHTNESS_LEVELS[i]));
+    Serial.print(pwmToPercent(config.brightnessLevels[i]));
   }
   Serial.println("]");
-  Serial.print("Fade speed: "); Serial.println(FADE_STEP);
+  Serial.print("Fade speed: "); Serial.println(config.fadeStep);
 
   // PWM configuration for LED (new ESP32 API)
   ledcAttach(LED_PIN, PWM_FREQ, PWM_RESOLUTION);
@@ -659,7 +620,7 @@ void setup() {
   }
 
   // Reduce WiFi power to limit heat
-  esp_wifi_set_max_tx_power(8);  // Reduce from 20dBm to 8dBm
+  esp_wifi_set_max_tx_power(WIFI_TX_POWER_DBM);  // Reduce from 20dBm to save power
 
   // Power Management: DFS + Auto Light Sleep (saves ~20-30mA)
   esp_pm_config_esp32c3_t pm_config = {
@@ -681,35 +642,35 @@ void setup() {
 
 void loop() {
   // Handle captive portal
-  if (apActive) {
-    dnsServer.processNextRequest();
-    server.handleClient();
+  if (portal.apActive) {
+    portal.dnsServer.processNextRequest();
+    portal.server.handleClient();
     checkPortalTimeout();
   }
 
   // Progressive fade management
-  if (currentBrightness != targetBrightness) {
-    if (currentBrightness < targetBrightness) {
+  if (led.currentBrightness != led.targetBrightness) {
+    if (led.currentBrightness < led.targetBrightness) {
       // Fade up - Protection against uint8_t overflow
-      if (targetBrightness - currentBrightness <= FADE_STEP) {
+      if (led.targetBrightness - led.currentBrightness <= config.fadeStep) {
         // Last step: snap directly to target
-        currentBrightness = targetBrightness;
+        led.currentBrightness = led.targetBrightness;
       } else {
-        currentBrightness += FADE_STEP;
+        led.currentBrightness += config.fadeStep;
       }
     } else {
       // Fade down - Protection against uint8_t underflow
-      if (currentBrightness - targetBrightness <= FADE_STEP) {
+      if (led.currentBrightness - led.targetBrightness <= config.fadeStep) {
         // Last step: snap directly to target
-        currentBrightness = targetBrightness;
+        led.currentBrightness = led.targetBrightness;
       } else {
-        currentBrightness -= FADE_STEP;
+        led.currentBrightness -= config.fadeStep;
       }
     }
 
-    ledcWrite(LED_PIN, currentBrightness);
-    delay(10);  // Active fade: 10ms for smooth transition
+    ledcWrite(LED_PIN, led.currentBrightness);
+    delay(FADE_UPDATE_MS);  // Active fade: smooth PWM transition
   } else {
-    delay(250);  // Idle: slow down to 4Hz to save CPU/power
+    delay(IDLE_POLL_MS);  // Idle: slow down polling to save CPU/power
   }
 }

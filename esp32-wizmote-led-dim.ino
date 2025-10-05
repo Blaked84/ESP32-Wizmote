@@ -427,53 +427,69 @@ void onEspNowRecv(const esp_now_recv_info *info, const uint8_t *data, int len) {
   }
   lastButtonPress = now;
 
-  // Search for button codes in the payload
+  // Validate WizMote payload length (minimum 7 bytes: program + seq[4] + unknown + button)
+  if (len < 7) {
+    Serial.println("Invalid WizMote payload length");
+    return;
+  }
+
+  // Optional: validate program byte (0x91 or 0x81)
+  if (data[0] != 0x91 && data[0] != 0x81) {
+    Serial.println("Invalid WizMote program byte");
+    return;
+  }
+
+  // Read button code from FIXED position (byte 6)
+  uint8_t button = data[6];
+
+  // Debug: print full payload
+  Serial.print("WizMote payload: ");
   for (int i = 0; i < len; i++) {
-    if (data[i] == WIZMOTE_BUTTON_ON) {  // ON Button - Cycle between levels
-      // Block if a fade is in progress (except for OFF)
-      if (currentBrightness != targetBrightness) {
-        break;
-      }
-      if (currentLevel == 0) {
-        // If off, restore last used level
-        currentLevel = lastUsedLevel;
-      } else {
-        // If on, normal cycle
-        currentLevel++;
-        if (currentLevel > NUM_LEVELS) {
-          currentLevel = 1;  // Loop: 1 -> 2 -> 3 -> ... -> 1
-        }
-      }
+    Serial.printf("%02X ", data[i]);
+  }
+  Serial.printf("→ button=%d\n", button);
 
-      // Save current level
-      lastUsedLevel = currentLevel;
-
-      // Set target based on level (direct array access)
-      targetBrightness = BRIGHTNESS_LEVELS[currentLevel - 1];
-      Serial.print("Level ");
-      Serial.print(currentLevel);
-      Serial.print("/");
-      Serial.println(NUM_LEVELS);
-
-      // Manage connectionless PS based on state
-      updateConnectionlessPowerSave(currentLevel);
-
-      break;  // Exit loop after processing button
+  // Process button press
+  if (button == WIZMOTE_BUTTON_ON) {  // ON Button - Cycle between levels
+    // Block if a fade is in progress (except for OFF)
+    if (currentBrightness != targetBrightness) {
+      return;
     }
-    else if (data[i] == 2) {  // OFF Button
-      // Ignore if already off or turning off
-      if (currentLevel == 0 && targetBrightness == 0) {
-        break;
+    if (currentLevel == 0) {
+      // If off, restore last used level
+      currentLevel = lastUsedLevel;
+    } else {
+      // If on, normal cycle
+      currentLevel++;
+      if (currentLevel > NUM_LEVELS) {
+        currentLevel = 1;  // Loop: 1 -> 2 -> 3 -> ... -> 1
       }
-      currentLevel = 0;
-      targetBrightness = BRIGHTNESS_OFF;
-      Serial.println("LED OFF");
-
-      // Manage connectionless PS based on state
-      updateConnectionlessPowerSave(currentLevel);
-
-      break;  // Exit loop after processing OFF button
     }
+
+    // Save current level
+    lastUsedLevel = currentLevel;
+
+    // Set target based on level (direct array access)
+    targetBrightness = BRIGHTNESS_LEVELS[currentLevel - 1];
+    Serial.print("Level ");
+    Serial.print(currentLevel);
+    Serial.print("/");
+    Serial.println(NUM_LEVELS);
+
+    // Manage connectionless PS based on state
+    updateConnectionlessPowerSave(currentLevel);
+  }
+  else if (button == 2) {  // OFF Button
+    // Ignore if already off or turning off
+    if (currentLevel == 0 && targetBrightness == 0) {
+      return;
+    }
+    currentLevel = 0;
+    targetBrightness = BRIGHTNESS_OFF;
+    Serial.println("LED OFF");
+
+    // Manage connectionless PS based on state
+    updateConnectionlessPowerSave(currentLevel);
   }
 }
 
